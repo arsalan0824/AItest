@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AirPods Gemini Voice (Continuous)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; }
+    .row { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
+    input, select { flex: 1; font-size: 1rem; padding: 0.75rem; min-width: 160px; }
+    button { font-size: 1rem; padding: 0.75rem 1rem; cursor: pointer; }
+    #talkBtn { width: 100%; font-size: 1.25rem; padding: 1rem 1.5rem; margin-bottom: 0.75rem; border-radius: 8px; border: 1px solid #ccc; }
+    #talkBtn.active { background: #dc2626; color: #fff; border-color: #b91c1c; }
+    pre { white-space: pre-wrap; background: #f4f4f5; padding: 1rem; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <input id="apiKeyInput" type="password" placeholder="Paste Gemini API key here" autocomplete="off" />
+    <button id="saveKeyBtn" type="button">Save Key</button>
+    <button id="clearKeyBtn" type="button">Clear</button>
+  </div>
+
+  <div class="row">
+    <select id="modelSelect" aria-label="Gemini Model">
+      <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (fastest)</option>
+      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+      <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+    </select>
+  </div>
+
+  <button id="talkBtn" type="button">Start Continuous Mode</button>
+  <p id="status">Ready</p>
+  <h3>You said:</h3>
+  <pre id="heard"></pre>
+  <h3>Gemini:</h3>
+  <pre id="reply"></pre>
+
+  <script>
+    const STORAGE_KEY = "gemini_voice_api_key";
+    const MODEL_STORAGE_KEY = "gemini_voice_model";
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const apiKeyInput = document.getElementById("apiKeyInput");
+    const saveKeyBtn = document.getElementById("saveKeyBtn");
+    const clearKeyBtn = document.getElementById("clearKeyBtn");
+    const modelSelect = document.getElementById("modelSelect");
+    const talkBtn = document.getElementById("talkBtn");
+    const statusEl = document.getElementById("status");
+    const heardEl = document.getElementById("heard");
+    const replyEl = document.getElementById("reply");
+
+    let isRunning = false;
+    let isBusy = false; // true while asking Gemini or speaking
+    let recognition = null;
+    let restartTimer = null;
+
+    const savedKey = localStorage.getItem(STORAGE_KEY);
+    if (savedKey) apiKeyInput.value = savedKey;
+
+    const savedModel = localStorage.getItem(MODEL_STORAGE_KEY);
+    if (savedModel && [...modelSelect.options].some((o) => o.value === savedModel)) {
+      modelSelect.value = savedModel;
+    }
+
+    modelSelect.addEventListener("change", () => {
+      localStorage.setItem(MODEL_STORAGE_KEY, modelSelect.value);
+    });
+
+    saveKeyBtn.addEventListener("click", () => {
+      const key = apiKeyInput.value.trim();
+      if (!key) {
+        statusEl.textContent = "Enter an API key first.";
+        return;
+      }
+      localStorage.setItem(STORAGE_KEY, key);
+      statusEl.textContent = "API key saved on this device.";
+    });
+
+    clearKeyBtn.addEventListener("click", () => {
+      localStorage.removeItem(STORAGE_KEY);
+      apiKeyInput.value = "";
+      statusEl.textContent = "API key cleared from this device.";
+    });
+
+    function getApiKey() {
+      return apiKeyInput.value.trim() || localStorage.getItem(STORAGE_KEY) || "";
+    }
+
+    function scheduleNextListen(delayMs = 250) {
+      clearTimeout(restartTimer);
+      if (!isRunning) return;
+      restartTimer = setTimeout(() => {
+        if (isRunning && !isBusy) {
+          startListening();
+        }
+      }, delayMs);
+    }
+
+    function speak(text) {
+      if (!("speechSynthesis" in window) || !text) {
+        isBusy = false;
+        scheduleNextListen(250);
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1.1;
+      utterance.onend = () => {
+        isBusy = false;
+        if (isRunning) {
+          scheduleNextListen(250);
+        } else {
+          statusEl.textContent = "Stopped";
+        }
+      };
+      utterance.onerror = () => {
+        isBusy = false;
+        if (isRunning) scheduleNextListen(300);
+      };
+      window.speechSynthesis.speak(utterance);
+    }
+
+    async function askGemini(prompt) {
+      const apiKey = getApiKey();
+      if (!apiKey) {
+        isBusy = false;
+        stopMode("Please enter and save a Gemini API key first.");
+        return;
+      }
+
+      isBusy = true;
+      const model = modelSelect.value;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      statusEl.textContent = "Asking Gemini...";
+
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: "Answer with only the bare minimum words needed—a single word or short phrase if possible. Never repeat or reword the question. No punctuation fluff, no greetings, no explanations. Example: 'What is the capital of Texas?' -> 'Austin'." }]
+            },
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              maxOutputTokens: 30,
+              temperature: 0
+            }
+          })
+        });
+
+        if (!res.ok) throw new Error(`API error ${res.status}`);
+
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts
+          ?.filter((p) => !p.thought && p.text)
+          .map((p) => p.text)
+          .join("")
+          .trim() || "No response.";
+
+        replyEl.textContent = text;
+        if (!isRunning) {
+          isBusy = false;
+          return;
+        }
+        statusEl.textContent = "Speaking...";
+        speak(text);
+      } catch (err) {
+        isBusy = false;
+        statusEl.textContent = `Error: ${err.message}`;
+        if (isRunning) scheduleNextListen(1000);
+      }
+    }
+
+    function startListening() {
+      if (!isRunning || isBusy || !SpeechRecognition) return;
+
+      recognition = new SpeechRecognition();
+      recognition.lang = "en-US";
+      recognition.continuous = false;
+      recognition.interimResults = true;
+
+      let sent = false;
+      let latestText = "";
+
+      recognition.onstart = () => {
+        statusEl.textContent = "Listening...";
+        heardEl.textContent = "";
+      };
+
+      recognition.onresult = async (event) => {
+        let interim = "";
+        let finalText = "";
+
+        for (let i = 0; i < event.results.length; i++) {
+          const piece = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalText += piece;
+          } else {
+            interim += piece;
+          }
+        }
+
+        latestText = (finalText || interim).trim();
+        heardEl.textContent = latestText;
+
+        if (finalText.trim() && !sent) {
+          sent = true;
+          isBusy = true;
+          recognition.stop();
+          await askGemini(finalText.trim());
+        }
+      };
+
+      recognition.onerror = (event) => {
+        if (event.error === "no-speech" || event.error === "aborted") {
+          return; // normal in continuous mode, onend will restart
+        }
+        statusEl.textContent = `Mic error: ${event.error}`;
+      };
+
+      recognition.onend = async () => {
+        if (!isRunning) return;
+        if (!sent && latestText) {
+          sent = true;
+          isBusy = true;
+          await askGemini(latestText);
+        } else if (!isBusy) {
+          // Restart automatically if nothing was heard
+          scheduleNextListen(200);
+        }
+      };
+
+      try {
+        recognition.start();
+      } catch (_) {
+        scheduleNextListen(300);
+      }
+    }
+
+    function stopMode(message = "Stopped") {
+      isRunning = false;
+      isBusy = false;
+      clearTimeout(restartTimer);
+      if (recognition) {
+        try { recognition.abort(); } catch (_) {}
+        recognition = null;
+      }
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      talkBtn.textContent = "Start Continuous Mode";
+      talkBtn.classList.remove("active");
+      statusEl.textContent = message;
+    }
+
+    talkBtn.addEventListener("click", () => {
+      if (isRunning) {
+        stopMode("Stopped");
+        return;
+      }
+      if (!getApiKey()) {
+        statusEl.textContent = "Please enter and save a Gemini API key first.";
+        return;
+      }
+      if (!SpeechRecognition) {
+        statusEl.textContent = "SpeechRecognition is not supported in this browser.";
+        return;
+      }
+      isRunning = true;
+      talkBtn.textContent = "Stop";
+      talkBtn.classList.add("active");
+      startListening();
+    });
+  </script>
+</body>
+</html>
