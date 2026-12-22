@@ -3,30 +3,55 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AirPods Gemini Voice (Continuous)</title>
+  <title>AirPods Gemini Voice + Mic Center</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; }
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 1.5rem auto; padding: 0 1rem; color: #111827; }
+    .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 1rem; margin-bottom: 1rem; background: #fff; }
     .row { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
-    input, select { flex: 1; font-size: 1rem; padding: 0.75rem; min-width: 160px; }
-    button { font-size: 1rem; padding: 0.75rem 1rem; cursor: pointer; }
-    #talkBtn { width: 100%; font-size: 1.25rem; padding: 1rem 1.5rem; margin-bottom: 0.75rem; border-radius: 8px; border: 1px solid #ccc; }
+    input, select { flex: 1; font-size: 1rem; padding: 0.65rem; min-width: 150px; border: 1px solid #d1d5db; border-radius: 6px; }
+    button { font-size: 0.95rem; padding: 0.65rem 1rem; cursor: pointer; border-radius: 6px; border: 1px solid #d1d5db; background: #f9fafb; }
+    #talkBtn { width: 100%; font-size: 1.15rem; padding: 0.95rem 1.25rem; margin-bottom: 0.5rem; font-weight: 600; }
     #talkBtn.active { background: #dc2626; color: #fff; border-color: #b91c1c; }
-    pre { white-space: pre-wrap; background: #f4f4f5; padding: 1rem; border-radius: 8px; }
+    #testMicBtn.active { background: #2563eb; color: #fff; border-color: #1d4ed8; }
+    .meter-wrap { width: 100%; height: 14px; background: #e5e7eb; border-radius: 999px; overflow: hidden; margin: 0.5rem 0; }
+    .meter-fill { height: 100%; width: 0%; background: #16a34a; transition: width 60ms linear; }
+    .muted { font-size: 0.85rem; color: #6b7280; margin: 0.25rem 0 0; }
+    pre { white-space: pre-wrap; background: #f4f4f5; padding: 0.75rem; border-radius: 8px; margin: 0.4rem 0 0.9rem; min-height: 1.5rem; }
+    h3 { margin: 0 0 0.5rem; font-size: 1rem; }
   </style>
 </head>
 <body>
-  <div class="row">
-    <input id="apiKeyInput" type="password" placeholder="Paste Gemini API key here" autocomplete="off" />
-    <button id="saveKeyBtn" type="button">Save Key</button>
-    <button id="clearKeyBtn" type="button">Clear</button>
+  <div class="card">
+    <div class="row">
+      <input id="apiKeyInput" type="password" placeholder="Paste Gemini API key here" autocomplete="off" />
+      <button id="saveKeyBtn" type="button">Save Key</button>
+      <button id="clearKeyBtn" type="button">Clear</button>
+    </div>
+    <div class="row" style="margin-bottom:0;">
+      <select id="modelSelect" aria-label="Gemini Model">
+        <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (fastest)</option>
+        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+        <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+      </select>
+    </div>
   </div>
 
-  <div class="row">
-    <select id="modelSelect" aria-label="Gemini Model">
-      <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (fastest)</option>
-      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-      <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
-    </select>
+  <div class="card">
+    <h3>Mic Testing Center</h3>
+    <div class="row">
+      <select id="micSelect" aria-label="Microphone Input">
+        <option value="">Tap "Refresh Mics" to list AirPods / Phone mic</option>
+      </select>
+      <button id="refreshMicsBtn" type="button">Refresh Mics</button>
+    </div>
+    <div class="row" style="margin-bottom:0.25rem;">
+      <button id="testMicBtn" type="button">Start Mic Test</button>
+      <span id="micStatus" class="muted" style="align-self:center;">Not testing</span>
+    </div>
+    <div class="meter-wrap">
+      <div id="meterFill" class="meter-fill"></div>
+    </div>
+    <p class="muted">Active input: <strong id="activeMicLabel">Default</strong></p>
   </div>
 
   <button id="talkBtn" type="button">Start Continuous Mode</button>
@@ -39,21 +64,34 @@
   <script>
     const STORAGE_KEY = "gemini_voice_api_key";
     const MODEL_STORAGE_KEY = "gemini_voice_model";
+    const MIC_STORAGE_KEY = "gemini_voice_mic_id";
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     const apiKeyInput = document.getElementById("apiKeyInput");
     const saveKeyBtn = document.getElementById("saveKeyBtn");
     const clearKeyBtn = document.getElementById("clearKeyBtn");
     const modelSelect = document.getElementById("modelSelect");
+    const micSelect = document.getElementById("micSelect");
+    const refreshMicsBtn = document.getElementById("refreshMicsBtn");
+    const testMicBtn = document.getElementById("testMicBtn");
+    const micStatus = document.getElementById("micStatus");
+    const meterFill = document.getElementById("meterFill");
+    const activeMicLabel = document.getElementById("activeMicLabel");
     const talkBtn = document.getElementById("talkBtn");
     const statusEl = document.getElementById("status");
     const heardEl = document.getElementById("heard");
     const replyEl = document.getElementById("reply");
 
     let isRunning = false;
-    let isBusy = false; // true while asking Gemini or speaking
+    let isBusy = false;
     let recognition = null;
     let restartTimer = null;
+
+    let testStream = null;
+    let audioCtx = null;
+    let analyser = null;
+    let meterRaf = null;
+    let selectedMicId = localStorage.getItem(MIC_STORAGE_KEY) || "";
 
     const savedKey = localStorage.getItem(STORAGE_KEY);
     if (savedKey) apiKeyInput.value = savedKey;
@@ -87,13 +125,146 @@
       return apiKeyInput.value.trim() || localStorage.getItem(STORAGE_KEY) || "";
     }
 
+    async function loadMicrophones(requestPermission = false) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+        micStatus.textContent = "Mic listing not supported in this browser.";
+        return;
+      }
+
+      if (requestPermission && navigator.mediaDevices.getUserMedia) {
+        try {
+          const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          tempStream.getTracks().forEach((t) => t.stop());
+        } catch (err) {
+          micStatus.textContent = `Mic permission error: ${err.message}`;
+          return;
+        }
+      }
+
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter((d) => d.kind === "audioinput");
+      micSelect.innerHTML = "";
+
+      if (mics.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No microphones found";
+        micSelect.appendChild(opt);
+        return;
+      }
+
+      mics.forEach((mic, idx) => {
+        const opt = document.createElement("option");
+        opt.value = mic.deviceId;
+        opt.textContent = mic.label || `Microphone ${idx + 1}`;
+        micSelect.appendChild(opt);
+      });
+
+      if (selectedMicId && mics.some((m) => m.deviceId === selectedMicId)) {
+        micSelect.value = selectedMicId;
+      } else {
+        selectedMicId = mics[0].deviceId;
+        micSelect.value = selectedMicId;
+      }
+
+      updateActiveMicLabel();
+      micStatus.textContent = `Found ${mics.length} mic(s).`;
+    }
+
+    function updateActiveMicLabel() {
+      const selectedOption = micSelect.options[micSelect.selectedIndex];
+      activeMicLabel.textContent = selectedOption ? selectedOption.textContent : "Default";
+    }
+
+    micSelect.addEventListener("change", async () => {
+      selectedMicId = micSelect.value;
+      localStorage.setItem(MIC_STORAGE_KEY, selectedMicId);
+      updateActiveMicLabel();
+      if (testStream) {
+        stopMicTest();
+        await startMicTest();
+      }
+    });
+
+    refreshMicsBtn.addEventListener("click", () => loadMicrophones(true));
+
+    async function startMicTest() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        micStatus.textContent = "getUserMedia not supported.";
+        return;
+      }
+      stopMicTest();
+
+      const constraints = selectedMicId
+        ? { audio: { deviceId: { exact: selectedMicId } } }
+        : { audio: true };
+
+      try {
+        testStream = await navigator.mediaDevices.getUserMedia(constraints);
+        const track = testStream.getAudioTracks()[0];
+        if (track && track.label) activeMicLabel.textContent = track.label;
+
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioContextClass();
+        const source = audioCtx.createMediaStreamSource(testStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const draw = () => {
+          if (!analyser) return;
+          analyser.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) sum += data[i];
+          const avg = sum / data.length;
+          const pct = Math.min(100, Math.round((avg / 100) * 100));
+          meterFill.style.width = `${pct}%`;
+          meterRaf = requestAnimationFrame(draw);
+        };
+        draw();
+
+        testMicBtn.textContent = "Stop Mic Test";
+        testMicBtn.classList.add("active");
+        micStatus.textContent = "Testing live level... speak now!";
+        loadMicrophones(false);
+      } catch (err) {
+        micStatus.textContent = `Test failed: ${err.message}`;
+      }
+    }
+
+    function stopMicTest() {
+      if (meterRaf) cancelAnimationFrame(meterRaf);
+      meterRaf = null;
+      analyser = null;
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+      if (testStream) {
+        testStream.getTracks().forEach((t) => t.stop());
+        testStream = null;
+      }
+      meterFill.style.width = "0%";
+      testMicBtn.textContent = "Start Mic Test";
+      testMicBtn.classList.remove("active");
+      micStatus.textContent = "Not testing";
+    }
+
+    testMicBtn.addEventListener("click", () => {
+      if (testStream) stopMicTest();
+      else startMicTest();
+    });
+
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", () => loadMicrophones(false));
+    }
+
     function scheduleNextListen(delayMs = 250) {
       clearTimeout(restartTimer);
       if (!isRunning) return;
       restartTimer = setTimeout(() => {
-        if (isRunning && !isBusy) {
-          startListening();
-        }
+        if (isRunning && !isBusy) startListening();
       }, delayMs);
     }
 
@@ -108,11 +279,8 @@
       utterance.rate = 1.1;
       utterance.onend = () => {
         isBusy = false;
-        if (isRunning) {
-          scheduleNextListen(250);
-        } else {
-          statusEl.textContent = "Stopped";
-        }
+        if (isRunning) scheduleNextListen(250);
+        else statusEl.textContent = "Stopped";
       };
       utterance.onerror = () => {
         isBusy = false;
@@ -195,11 +363,8 @@
 
         for (let i = 0; i < event.results.length; i++) {
           const piece = event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            finalText += piece;
-          } else {
-            interim += piece;
-          }
+          if (event.results[i].isFinal) finalText += piece;
+          else interim += piece;
         }
 
         latestText = (finalText || interim).trim();
@@ -214,9 +379,11 @@
       };
 
       recognition.onerror = (event) => {
-        if (event.error === "no-speech" || event.error === "aborted") {
-          return; // normal in continuous mode, onend will restart
+        if (event.error === "service-not-allowed" || event.error === "not-allowed") {
+          stopMode(`Mic error: ${event.error}`);
+          return;
         }
+        if (event.error === "no-speech" || event.error === "aborted") return;
         statusEl.textContent = `Mic error: ${event.error}`;
       };
 
@@ -227,7 +394,6 @@
           isBusy = true;
           await askGemini(latestText);
         } else if (!isBusy) {
-          // Restart automatically if nothing was heard
           scheduleNextListen(200);
         }
       };
@@ -268,6 +434,7 @@
         statusEl.textContent = "SpeechRecognition is not supported in this browser.";
         return;
       }
+      if (testStream) stopMicTest();
       isRunning = true;
       talkBtn.textContent = "Stop";
       talkBtn.classList.add("active");
