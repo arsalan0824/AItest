@@ -21,7 +21,6 @@
 <select id="model">
   <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (fastest)</option>
   <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
 </select>
 <label>Voice speed: <span id="rateVal"></span></label>
 <input id="rate" type="range" min="0.6" max="1.2" step="0.05" value="0.85">
@@ -44,7 +43,7 @@ const store = {
 let running = false, session = 0, ctx = null, mic = null, timer = null, utterance = null;
 
 $("key").value = store.get("gemini_voice_api_key");
-if (store.get("gemini_voice_model")) $("model").value = store.get("gemini_voice_model");
+if (["gemini-3.5-flash-lite", "gemini-3.8-flash"].includes(store.get("gemini_voice_model"))) $("model").value = store.get("gemini_voice_model");
 if (store.get("gemini_voice_rate")) $("rate").value = store.get("gemini_voice_rate");
 $("rateVal").textContent = $("rate").value;
 
@@ -81,7 +80,7 @@ function speak(text, done) {
     utterance.onend = utterance.onerror = finish;
     const fallback = setTimeout(finish, Math.max(5000, text.length * 200));
     speechSynthesis.speak(utterance);
-  }, 300);
+  }, 50);
 }
 $("testAudio").onclick = () => {
   if (running) return;
@@ -98,7 +97,15 @@ function closeMic() {
   $("meterFill").style.width = "0";
 }
 
-function toWavBase64(chunks, sampleRate) {
+function toWavBase64(chunks, inputRate) {
+  // Shrink to about 16 kHz so the upload is smaller and faster
+  const step = Math.max(1, Math.floor(inputRate / 16000));
+  const sampleRate = Math.round(inputRate / step);
+  chunks = chunks.map((c) => Float32Array.from({ length: Math.floor(c.length / step) }, (_, i) => {
+    let sum = 0;
+    for (let j = 0; j < step; j++) sum += c[i * step + j];
+    return sum / step;
+  }));
   const length = chunks.reduce((n, c) => n + c.length, 0);
   const view = new DataView(new ArrayBuffer(44 + length * 2));
   const str = (o, s) => [...s].forEach((c, i) => view.setUint8(o + i, c.charCodeAt(0)));
@@ -134,7 +141,7 @@ async function listen() {
     await ctx.resume();
     $("activeMic").textContent = stream.getAudioTracks()[0].label || "Default";
     const source = ctx.createMediaStreamSource(stream);
-    const node = ctx.createScriptProcessor(4096, 1, 1);
+    const node = ctx.createScriptProcessor(2048, 1, 1);
     mic = { stream, source, node };
     let chunks = [], started = false, noise = 0.005, lastVoice = 0, startTime = 0;
 
@@ -142,7 +149,7 @@ async function listen() {
       const data = new Float32Array(e.inputBuffer.getChannelData(0));
       const level = Math.sqrt(data.reduce((s, x) => s + x * x, 0) / data.length);
       $("meterFill").style.width = Math.min(100, level * 700) + "%";
-      const loud = level > Math.max(0.012, noise * 3);
+      const loud = level > Math.max(0.007, noise * 2.2);
       const now = Date.now();
       chunks.push(data);
       if (loud) {
@@ -151,8 +158,8 @@ async function listen() {
       }
       if (!started) {
         noise = noise * 0.9 + level * 0.1;
-        if (chunks.length > 5) chunks.shift();
-      } else if (now - lastVoice > 1200 || now - startTime > 15000) {
+        if (chunks.length > 20) chunks.shift();
+      } else if (now - lastVoice > 1000 || now - startTime > 15000) {
         closeMic();
         ask(toWavBase64(chunks, ctx.sampleRate));
       }
@@ -167,7 +174,7 @@ async function listen() {
 
 async function ask(audio) {
   const id = session;
-  const next = () => { if (running && id === session) timer = setTimeout(listen, 500); };
+  const next = () => { if (running && id === session) timer = setTimeout(listen, 200); };
   $("status").textContent = "Asking Gemini...";
   try {
     const url = "https://generativelanguage.googleapis.com/v1beta/models/" + $("model").value +
@@ -176,9 +183,9 @@ async function ask(audio) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: 'The audio is a spoken question. Return JSON {"heard": "the words spoken", "answer": "the bare minimum words needed, ideally one word or a short phrase"}. If there is no clear speech, return empty strings.' }] },
+        systemInstruction: { parts: [{ text: 'The audio is someone talking casually. Expect mumbling, slang, accents, fast speech, filler words, false starts and background noise. Work out what they most likely meant from context and answer that. Do not require clear or proper phrasing. Return JSON {"heard": "the words spoken", "answer": "the bare minimum words needed, ideally one word or a short phrase"}. Return empty strings only if nobody is speaking. If you truly cannot make out the question, set answer to "Say that again?".' }] },
         contents: [{ parts: [{ inlineData: { mimeType: "audio/wav", data: audio } }] }],
-        generationConfig: { maxOutputTokens: 1000, responseMimeType: "application/json" }
+        generationConfig: { maxOutputTokens: 1000, thinkingConfig: { thinkingLevel: $("model").value.includes("lite") ? "minimal" : "low" }, responseMimeType: "application/json" }
       })
     });
     if (!res.ok) throw new Error("API error " + res.status);
