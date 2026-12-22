@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AirPods Gemini Voice + Mic Center</title>
+  <title>AirPods Gemini Voice</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 600px; margin: 1.5rem auto; padding: 0 1rem; color: #111827; }
     .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 1rem; margin-bottom: 1rem; background: #fff; }
@@ -33,6 +33,7 @@
         <option value="gemini-3.8-flash">gemini-3.8-flash</option>
         <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
       </select>
+      <button id="testAudioBtn" type="button">Test Audio</button>
     </div>
   </div>
 
@@ -71,6 +72,7 @@
     const saveKeyBtn = document.getElementById("saveKeyBtn");
     const clearKeyBtn = document.getElementById("clearKeyBtn");
     const modelSelect = document.getElementById("modelSelect");
+    const testAudioBtn = document.getElementById("testAudioBtn");
     const micSelect = document.getElementById("micSelect");
     const refreshMicsBtn = document.getElementById("refreshMicsBtn");
     const testMicBtn = document.getElementById("testMicBtn");
@@ -86,6 +88,9 @@
     let isBusy = false;
     let recognition = null;
     let restartTimer = null;
+    let speakTimer = null;
+    let currentUtterance = null;
+    let unlockCtx = null;
 
     let testStream = null;
     let audioCtx = null;
@@ -124,6 +129,100 @@
     function getApiKey() {
       return apiKeyInput.value.trim() || localStorage.getItem(STORAGE_KEY) || "";
     }
+
+    function unlockAudio() {
+      try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!unlockCtx && AudioContextClass) {
+          unlockCtx = new AudioContextClass();
+        }
+        if (unlockCtx && unlockCtx.state === "suspended") {
+          unlockCtx.resume().catch(() => {});
+        }
+        if ("speechSynthesis" in window) {
+          window.speechSynthesis.getVoices();
+        }
+      } catch (_) {}
+    }
+
+    function cleanForSpeech(text) {
+      return String(text || "")
+        .replace(/[<>*_`#]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    function speak(text, delayMs = 450, restartAfter = true) {
+      const spoken = cleanForSpeech(text);
+      if (!("speechSynthesis" in window) || !spoken) {
+        isBusy = false;
+        if (restartAfter && isRunning) scheduleNextListen(500);
+        return;
+      }
+
+      clearTimeout(speakTimer);
+      unlockAudio();
+
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+
+      speakTimer = setTimeout(() => {
+        if (restartAfter && !isRunning) {
+          isBusy = false;
+          return;
+        }
+
+        const voices = window.speechSynthesis.getVoices();
+        const utterance = new SpeechSynthesisUtterance(spoken);
+        currentUtterance = utterance;
+        utterance.lang = "en-US";
+        utterance.rate = 1.05;
+        utterance.volume = 1;
+
+        const enVoice = voices.find((v) => v.lang && v.lang.startsWith("en-US"));
+        if (enVoice) utterance.voice = enVoice;
+
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          currentUtterance = null;
+          isBusy = false;
+          if (restartAfter) {
+            if (isRunning) {
+              statusEl.textContent = "Waiting to listen...";
+              scheduleNextListen(700);
+            } else {
+              statusEl.textContent = "Stopped";
+            }
+          } else {
+            statusEl.textContent = "Audio test finished";
+          }
+        };
+
+        utterance.onend = finish;
+        utterance.onerror = finish;
+
+        try {
+          window.speechSynthesis.speak(utterance);
+        } catch (_) {
+          finish();
+          return;
+        }
+
+        // Safety fallback in case iOS never fires onend
+        setTimeout(() => {
+          if (!finished) finish();
+        }, Math.max(4000, spoken.length * 140));
+      }, delayMs);
+    }
+
+    testAudioBtn.addEventListener("click", () => {
+      unlockAudio();
+      statusEl.textContent = "Testing AirPods audio...";
+      speak("Austin", 100, false);
+    });
 
     async function loadMicrophones(requestPermission = false) {
       if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
@@ -260,33 +359,12 @@
       navigator.mediaDevices.addEventListener("devicechange", () => loadMicrophones(false));
     }
 
-    function scheduleNextListen(delayMs = 250) {
+    function scheduleNextListen(delayMs = 500) {
       clearTimeout(restartTimer);
       if (!isRunning) return;
       restartTimer = setTimeout(() => {
         if (isRunning && !isBusy) startListening();
       }, delayMs);
-    }
-
-    function speak(text) {
-      if (!("speechSynthesis" in window) || !text) {
-        isBusy = false;
-        scheduleNextListen(250);
-        return;
-      }
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1.1;
-      utterance.onend = () => {
-        isBusy = false;
-        if (isRunning) scheduleNextListen(250);
-        else statusEl.textContent = "Stopped";
-      };
-      utterance.onerror = () => {
-        isBusy = false;
-        if (isRunning) scheduleNextListen(300);
-      };
-      window.speechSynthesis.speak(utterance);
     }
 
     async function askGemini(prompt) {
@@ -312,8 +390,7 @@
             },
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
-              maxOutputTokens: 30,
-              temperature: 0
+              maxOutputTokens: 30
             }
           })
         });
@@ -333,7 +410,7 @@
           return;
         }
         statusEl.textContent = "Speaking...";
-        speak(text);
+        speak(text, 450, true);
       } catch (err) {
         isBusy = false;
         statusEl.textContent = `Error: ${err.message}`;
@@ -344,6 +421,12 @@
     function startListening() {
       if (!isRunning || isBusy || !SpeechRecognition) return;
 
+      if (recognition) {
+        try { recognition.abort(); } catch (_) {}
+        recognition = null;
+      }
+
+      // Always create a fresh instance for iOS Safari reliability
       recognition = new SpeechRecognition();
       recognition.lang = "en-US";
       recognition.continuous = false;
@@ -373,7 +456,7 @@
         if (finalText.trim() && !sent) {
           sent = true;
           isBusy = true;
-          recognition.stop();
+          try { recognition.stop(); } catch (_) {}
           await askGemini(finalText.trim());
         }
       };
@@ -394,14 +477,14 @@
           isBusy = true;
           await askGemini(latestText);
         } else if (!isBusy) {
-          scheduleNextListen(200);
+          scheduleNextListen(350);
         }
       };
 
       try {
         recognition.start();
       } catch (_) {
-        scheduleNextListen(300);
+        scheduleNextListen(500);
       }
     }
 
@@ -409,6 +492,8 @@
       isRunning = false;
       isBusy = false;
       clearTimeout(restartTimer);
+      clearTimeout(speakTimer);
+      currentUtterance = null;
       if (recognition) {
         try { recognition.abort(); } catch (_) {}
         recognition = null;
@@ -435,6 +520,7 @@
         return;
       }
       if (testStream) stopMicTest();
+      unlockAudio();
       isRunning = true;
       talkBtn.textContent = "Stop";
       talkBtn.classList.add("active");
