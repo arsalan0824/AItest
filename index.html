@@ -25,6 +25,8 @@
 <label>Voice speed: <span id="rateVal"></span></label>
 <input id="rate" type="range" min="0.6" max="1.2" step="0.05" value="0.85">
 <button id="testAudio">Test Audio</button>
+<label>Mic sensitivity: <span id="sensVal"></span> (higher hears whispers)</label>
+<input id="sens" type="range" min="1" max="10" step="1" value="8">
 <select id="mic"><option value="">Default mic</option></select>
 <button id="refresh">Refresh Mics (tap with AirPods in)</button>
 <div class="meter"><div id="meterFill"></div></div>
@@ -46,6 +48,10 @@ $("key").value = store.get("gemini_voice_api_key");
 if (["gemini-3.5-flash-lite", "gemini-3.8-flash"].includes(store.get("gemini_voice_model"))) $("model").value = store.get("gemini_voice_model");
 if (store.get("gemini_voice_rate")) $("rate").value = store.get("gemini_voice_rate");
 $("rateVal").textContent = $("rate").value;
+
+if (store.get("gemini_voice_sens")) $("sens").value = store.get("gemini_voice_sens");
+$("sensVal").textContent = $("sens").value;
+$("sens").oninput = () => { $("sensVal").textContent = $("sens").value; store.set("gemini_voice_sens", $("sens").value); };
 
 $("saveKey").onclick = () => { store.set("gemini_voice_api_key", $("key").value.trim()); $("status").textContent = "Key saved."; };
 $("clearKey").onclick = () => { store.set("gemini_voice_api_key", ""); $("key").value = ""; $("status").textContent = "Key cleared."; };
@@ -106,6 +112,10 @@ function toWavBase64(chunks, inputRate) {
     for (let j = 0; j < step; j++) sum += c[i * step + j];
     return sum / step;
   }));
+  let peak = 0;
+  for (const c of chunks) for (const x of c) peak = Math.max(peak, Math.abs(x));
+  const gain = Math.min(30, 0.9 / (peak || 1));
+  chunks = chunks.map((c) => c.map((x) => x * gain));
   const length = chunks.reduce((n, c) => n + c.length, 0);
   const view = new DataView(new ArrayBuffer(44 + length * 2));
   const str = (o, s) => [...s].forEach((c, i) => view.setUint8(o + i, c.charCodeAt(0)));
@@ -130,12 +140,14 @@ async function listen() {
   const id = session;
   try {
     const wanted = $("mic").value;
+    // Noise suppression can erase whispers, so turn it off and let the mic boost itself
+    const opts = { noiseSuppression: false, autoGainControl: true };
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: wanted ? { deviceId: { exact: wanted } } : true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: wanted ? { ...opts, deviceId: { exact: wanted } } : opts });
     } catch (e) {
       if (!wanted) throw e;
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: opts });
     }
     if (id !== session) { stream.getTracks().forEach((t) => t.stop()); return; }
     await ctx.resume();
@@ -143,13 +155,14 @@ async function listen() {
     const source = ctx.createMediaStreamSource(stream);
     const node = ctx.createScriptProcessor(2048, 1, 1);
     mic = { stream, source, node };
-    let chunks = [], started = false, noise = 0.005, lastVoice = 0, startTime = 0;
+    let chunks = [], started = false, noise = 0.001, lastVoice = 0, startTime = 0;
 
     node.onaudioprocess = (e) => {
       const data = new Float32Array(e.inputBuffer.getChannelData(0));
       const level = Math.sqrt(data.reduce((s, x) => s + x * x, 0) / data.length);
-      $("meterFill").style.width = Math.min(100, level * 700) + "%";
-      const loud = level > Math.max(0.007, noise * 2.2);
+      $("meterFill").style.width = Math.min(100, level * 3000) + "%";
+      const floor = 0.02 * Math.pow(0.72, $("sens").value - 1);
+      const loud = level > Math.max(floor, noise * 1.8);
       const now = Date.now();
       chunks.push(data);
       if (loud) {
@@ -157,7 +170,7 @@ async function listen() {
         lastVoice = now;
       }
       if (!started) {
-        noise = noise * 0.9 + level * 0.1;
+        if (!loud) noise = noise * 0.9 + level * 0.1;
         if (chunks.length > 20) chunks.shift();
       } else if (now - lastVoice > 1000 || now - startTime > 15000) {
         closeMic();
@@ -183,7 +196,7 @@ async function ask(audio) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: 'The audio is someone talking casually. Expect mumbling, slang, accents, fast speech, filler words, false starts and background noise. Work out what they most likely meant from context and answer that. Do not require clear or proper phrasing. Return JSON {"heard": "the words spoken", "answer": "the bare minimum words needed, ideally one word or a short phrase"}. Return empty strings only if nobody is speaking. If you truly cannot make out the question, set answer to "Say that again?".' }] },
+        systemInstruction: { parts: [{ text: 'The audio is someone talking casually. Expect whispering, mumbling, slang, accents, fast speech, filler words, false starts and background noise. Work out what they most likely meant from context and answer that. Do not require clear or proper phrasing. Return JSON {"heard": "the words spoken", "answer": "the bare minimum words needed, ideally one word or a short phrase"}. Return empty strings only if nobody is speaking. If you truly cannot make out the question, set answer to "Say that again?".' }] },
         contents: [{ parts: [{ inlineData: { mimeType: "audio/wav", data: audio } }] }],
         generationConfig: { maxOutputTokens: 1000, thinkingConfig: { thinkingLevel: $("model").value.includes("lite") ? "minimal" : "low" }, responseMimeType: "application/json" }
       })
